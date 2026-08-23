@@ -1,0 +1,4 @@
+build/
+sdkconfig
+main/config.h
+.DS_Store
