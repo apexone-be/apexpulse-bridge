@@ -1,8 +1,10 @@
 #include "wifi_station.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 #include "config.h"
+#include "diagnostics.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -14,6 +16,7 @@
 static const char *TAG = "wifi";
 static EventGroupHandle_t wifi_events;
 static const EventBits_t WIFI_CONNECTED_BIT = BIT0;
+static bool reconnect_pending;
 
 static void wifi_event_handler(void *argument, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
@@ -24,11 +27,21 @@ static void wifi_event_handler(void *argument, esp_event_base_t event_base,
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(wifi_events, WIFI_CONNECTED_BIT);
+        reconnect_pending = true;
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_WIFI_DISCONNECT);
         ESP_LOGW(TAG, "Wi-Fi disconnected; reconnecting");
         esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *got_ip = event_data;
-        ESP_LOGI(TAG, "Wi-Fi connected, address=" IPSTR, IP2STR(&got_ip->ip_info.ip));
+        if (reconnect_pending) {
+            bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_WIFI_RECONNECT);
+            ESP_LOGI(TAG, "Wi-Fi reconnected, address=" IPSTR,
+                     IP2STR(&got_ip->ip_info.ip));
+            reconnect_pending = false;
+        } else {
+            ESP_LOGI(TAG, "Wi-Fi connected, address=" IPSTR,
+                     IP2STR(&got_ip->ip_info.ip));
+        }
         xEventGroupSetBits(wifi_events, WIFI_CONNECTED_BIT);
     }
 }

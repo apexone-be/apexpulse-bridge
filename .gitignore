@@ -4,3 +4,4 @@ sdkconfig
 main/config.h
 apexpulse-bridge.code-workspace
 .DS_Store
+log.apexpulse_bridge.*.txt

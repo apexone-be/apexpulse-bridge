@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "diagnostics.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -56,6 +57,7 @@ static int connect_upstream(void *context)
     (void)context;
     const int socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (socket_fd < 0) {
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_UPSTREAM_FAILURE);
         ESP_LOGE(TAG, "Unable to create upstream socket: errno=%d", errno);
         return -1;
     }
@@ -74,6 +76,7 @@ static int connect_upstream(void *context)
         .sin_port = htons(MODBUS_TCP_PORT),
     };
     if (inet_pton(AF_INET, APEXPULSE_MARSTEK_IPV4, &address.sin_addr) != 1) {
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_UPSTREAM_FAILURE);
         ESP_LOGE(TAG, "Invalid Marstek IPv4 address: %s", APEXPULSE_MARSTEK_IPV4);
         close(socket_fd);
         return -1;
@@ -82,6 +85,7 @@ static int connect_upstream(void *context)
     ESP_LOGI(TAG, "Connecting upstream to %s:%d", APEXPULSE_MARSTEK_IPV4,
              MODBUS_TCP_PORT);
     if (connect(socket_fd, (const struct sockaddr *)&address, sizeof(address)) < 0) {
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_UPSTREAM_FAILURE);
         ESP_LOGW(TAG, "Upstream connection failed: errno=%d", errno);
         close(socket_fd);
         return -1;
@@ -99,13 +103,20 @@ static void close_upstream(void *context, int socket_fd)
 static void upstream_state_changed(void *context, bool connected)
 {
     (void)context;
-    ESP_LOGI(TAG, "Upstream %s", connected ? "connected" : "disconnected");
+    if (connected) {
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_UPSTREAM_CONNECT);
+        ESP_LOGI(TAG, "Upstream connected");
+    } else {
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_UPSTREAM_FAILURE);
+        ESP_LOGW(TAG, "Upstream disconnected after failure");
+    }
 }
 
 static void log_transaction(void *context, const proxy_session_event_t *event)
 {
     const client_context_t *client = context;
     if (event->upstream_result == PROXY_UPSTREAM_OK) {
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_TRANSACTION_SUCCESS);
         ESP_LOGI(TAG,
                  "client=%s:%u tx=%u function=0x%02x request=%u response=%u "
                  "wait=%" PRId64 "ms upstream=%" PRId64 "ms total=%" PRId64 "ms",
@@ -118,6 +129,7 @@ static void log_transaction(void *context, const proxy_session_event_t *event)
                  event->upstream_metrics.upstream_response_ms,
                  event->total_request_ms);
     } else {
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_UPSTREAM_ERROR);
         ESP_LOGW(TAG,
                  "client=%s:%u tx=%u function=0x%02x request=%u response=%u "
                  "upstream_error=%d sent=%u wait=%" PRId64 "ms upstream=%" PRId64
@@ -143,6 +155,7 @@ static void client_task(void *argument)
 
     ESP_LOGI(TAG, "Client disconnected: %s:%u reason=%d", client->peer,
              (unsigned)client->port, result);
+    bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_DOWNSTREAM_DISCONNECT);
     shutdown(client->socket_fd, SHUT_RDWR);
     close(client->socket_fd);
     free(client);
@@ -186,11 +199,13 @@ static void listener_task(void *argument)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
+        bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_DOWNSTREAM_CONNECT);
 
         client_context_t *client = calloc(1, sizeof(*client));
         if (client == NULL) {
             ESP_LOGE(TAG, "Unable to allocate client context");
             close(client_socket);
+            bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_DOWNSTREAM_DISCONNECT);
             continue;
         }
         client->socket_fd = client_socket;
@@ -205,6 +220,7 @@ static void listener_task(void *argument)
                      (unsigned)client->port);
             close(client_socket);
             free(client);
+            bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_DOWNSTREAM_DISCONNECT);
         }
     }
 }

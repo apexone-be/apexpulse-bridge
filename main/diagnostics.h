@@ -1,0 +1,18 @@
+#pragma once
+
+#include "esp_err.h"
+
+typedef enum {
+    BRIDGE_DIAGNOSTIC_WIFI_DISCONNECT = 0,
+    BRIDGE_DIAGNOSTIC_WIFI_RECONNECT,
+    BRIDGE_DIAGNOSTIC_DOWNSTREAM_CONNECT,
+    BRIDGE_DIAGNOSTIC_DOWNSTREAM_DISCONNECT,
+    BRIDGE_DIAGNOSTIC_UPSTREAM_CONNECT,
+    BRIDGE_DIAGNOSTIC_UPSTREAM_FAILURE,
+    BRIDGE_DIAGNOSTIC_UPSTREAM_ERROR,
+    BRIDGE_DIAGNOSTIC_TRANSACTION_SUCCESS,
+    BRIDGE_DIAGNOSTIC_COUNTER_COUNT,
+} bridge_diagnostic_counter_t;
+
+esp_err_t bridge_diagnostics_start(void);
+void bridge_diagnostics_increment(bridge_diagnostic_counter_t counter);

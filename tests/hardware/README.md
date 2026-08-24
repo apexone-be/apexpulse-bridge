@@ -27,11 +27,39 @@ battery:
 
 ## Ongoing validation
 
-An overnight soak test under continuous Home Assistant polling completed with an approximately 20-minute interruption in battery data. The cause has not yet been determined, and long-term reliability remains under investigation.
+An overnight soak test under continuous Home Assistant polling completed with an
+approximately 20-minute interruption in battery data. The cause has not yet been
+determined, and long-term reliability remains under investigation.
 
-Useful observations to retain when the soak test completes include runtime,
-request and failure counts, reconnects, client disconnects, free-heap behavior,
-and whether manual intervention was required.
+## Soak-test diagnostics
+
+The firmware emits a compact `diagnostics` summary every 60 seconds containing:
+
+- uptime in seconds;
+- startup reset reason;
+- current and minimum free heap;
+- Wi-Fi disconnect and successful reconnect counts;
+- downstream client connection and disconnection counts;
+- upstream connection and disconnect/failure counts;
+- upstream timeout/error count;
+- successfully completed Modbus transaction count.
+
+The startup reset reason is also logged once during boot. Wi-Fi disconnects,
+successful reconnections, and upstream failures retain clear event logs in
+addition to the periodic summary. Counters are RAM-only and restart at zero after
+a reboot.
+
+During a soak test, capture the complete serial log and watch for:
+
+- unexpected reset reasons or uptime returning to zero;
+- steadily falling minimum free heap or unexpectedly low current free heap;
+- Wi-Fi disconnects without matching successful reconnects;
+- repeated upstream failures or errors;
+- client disconnect growth not explained by client behavior;
+- a stopped transaction counter while polling should still be active.
+
+When a soak test completes, retain the runtime, final diagnostic summary, relevant
+failure logs, and whether manual intervention was required.
 
 ## Pending physical failure tests
 
