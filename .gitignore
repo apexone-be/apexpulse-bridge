@@ -2,4 +2,5 @@ build/
 build-host/
 sdkconfig
 main/config.h
+apexpulse-bridge.code-workspace
 .DS_Store
