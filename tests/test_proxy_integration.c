@@ -34,6 +34,7 @@ typedef struct {
 
 typedef struct {
     uint16_t port;
+    atomic_int attempt_count;
     atomic_int connection_count;
 } connector_t;
 
@@ -95,6 +96,7 @@ static void unlock_upstream(void *context)
 static int connect_loopback(void *context)
 {
     connector_t *connector = context;
+    atomic_fetch_add(&connector->attempt_count, 1);
     const int socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (socket_fd < 0) {
         return -1;
@@ -139,6 +141,30 @@ static int create_listener(uint16_t *port)
     }
     *port = ntohs(address.sin_port);
     return listener;
+}
+
+static int reserve_unlistened_port(uint16_t *port)
+{
+    const int socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket_fd < 0) {
+        return -1;
+    }
+    struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_port = 0,
+        .sin_addr.s_addr = htonl(0x7f000001UL),
+    };
+    if (bind(socket_fd, (const struct sockaddr *)&address, sizeof(address)) < 0) {
+        close(socket_fd);
+        return -1;
+    }
+    socklen_t address_length = sizeof(address);
+    if (getsockname(socket_fd, (struct sockaddr *)&address, &address_length) < 0) {
+        close(socket_fd);
+        return -1;
+    }
+    *port = ntohs(address.sin_port);
+    return socket_fd;
 }
 
 static void initialize_upstream(proxy_upstream_t *upstream, test_lock_t *lock,
@@ -230,6 +256,7 @@ static bool test_concurrent_downstream_clients(void)
     CHECK(pthread_create(&server_thread, NULL, echo_server_main, &server) == 0);
 
     connector_t connector = {.port = port};
+    atomic_init(&connector.attempt_count, 0);
     atomic_init(&connector.connection_count, 0);
     test_lock_t lock;
     proxy_upstream_t upstream;
@@ -276,6 +303,7 @@ static bool test_concurrent_downstream_clients(void)
     pthread_join(server_thread, NULL);
 
     CHECK(atomic_load(&connector.connection_count) == 1);
+    CHECK(atomic_load(&connector.attempt_count) == 1);
     CHECK(atomic_load(&lock.maximum_holders) == 1);
     CHECK(!atomic_load(&server.pipelined));
     proxy_upstream_disconnect(&upstream);
@@ -348,6 +376,7 @@ static bool test_stale_disconnect_no_replay_then_reconnect(void)
     CHECK(pthread_create(&server_thread, NULL, stale_server_main, &server) == 0);
 
     connector_t connector = {.port = port};
+    atomic_init(&connector.attempt_count, 0);
     atomic_init(&connector.connection_count, 0);
     test_lock_t lock;
     proxy_upstream_t upstream;
@@ -373,6 +402,178 @@ static bool test_stale_disconnect_no_replay_then_reconnect(void)
     CHECK(server.second_connection_transaction == 0x2003);
 
     proxy_upstream_disconnect(&upstream);
+    pthread_mutex_destroy(&lock.mutex);
+    return true;
+}
+
+static bool test_initial_refusal_then_later_recovery(void)
+{
+    uint16_t refused_port = 0;
+    const int reserved_socket = reserve_unlistened_port(&refused_port);
+    CHECK(reserved_socket >= 0);
+    close(reserved_socket);
+
+    connector_t connector = {.port = refused_port};
+    atomic_init(&connector.attempt_count, 0);
+    atomic_init(&connector.connection_count, 0);
+    test_lock_t lock;
+    proxy_upstream_t upstream;
+    initialize_upstream(&upstream, &lock, &connector);
+
+    proxy_upstream_result_t result;
+    CHECK(transact(&upstream, 0x2501, &result));
+    CHECK(result == PROXY_UPSTREAM_CONNECT_FAILED);
+    CHECK(atomic_load(&connector.attempt_count) == 1);
+    CHECK(atomic_load(&connector.connection_count) == 0);
+
+    uint16_t recovery_port = 0;
+    echo_server_t server = {
+        .listener = create_listener(&recovery_port),
+        .request_count = 1,
+    };
+    CHECK(server.listener >= 0);
+    atomic_init(&server.pipelined, false);
+    atomic_init(&server.accepted, 0);
+    pthread_t server_thread;
+    CHECK(pthread_create(&server_thread, NULL, echo_server_main, &server) == 0);
+
+    connector.port = recovery_port;
+    CHECK(transact(&upstream, 0x2502, &result));
+    CHECK(result == PROXY_UPSTREAM_OK);
+    pthread_join(server_thread, NULL);
+    CHECK(atomic_load(&connector.attempt_count) == 2);
+    CHECK(atomic_load(&connector.connection_count) == 1);
+    CHECK(server.transaction_ids[0] == 0x2502);
+
+    proxy_upstream_disconnect(&upstream);
+    pthread_mutex_destroy(&lock.mutex);
+    return true;
+}
+
+typedef struct {
+    int listener;
+    atomic_int requests_received;
+} fragmented_response_server_t;
+
+static void *fragmented_response_server_main(void *argument)
+{
+    fragmented_response_server_t *server = argument;
+    const int client = accept(server->listener, NULL, NULL);
+    if (client >= 0) {
+        uint8_t request[MODBUS_TCP_MAX_ADU_SIZE];
+        size_t request_length = 0;
+        if (modbus_tcp_receive_adu(client, request, sizeof(request),
+                                   &request_length) == MODBUS_TCP_IO_OK) {
+            atomic_fetch_add(&server->requests_received, 1);
+            for (size_t index = 0; index < request_length; ++index) {
+                if (send(client, &request[index], 1, 0) != 1) {
+                    break;
+                }
+            }
+        }
+        close(client);
+    }
+    close(server->listener);
+    return NULL;
+}
+
+static bool test_fragmented_upstream_response(void)
+{
+    uint16_t port = 0;
+    fragmented_response_server_t server = {
+        .listener = create_listener(&port),
+    };
+    CHECK(server.listener >= 0);
+    atomic_init(&server.requests_received, 0);
+    pthread_t server_thread;
+    CHECK(pthread_create(&server_thread, NULL, fragmented_response_server_main,
+                         &server) == 0);
+
+    connector_t connector = {.port = port};
+    atomic_init(&connector.attempt_count, 0);
+    atomic_init(&connector.connection_count, 0);
+    test_lock_t lock;
+    proxy_upstream_t upstream;
+    initialize_upstream(&upstream, &lock, &connector);
+
+    proxy_upstream_result_t result;
+    CHECK(transact(&upstream, 0x2601, &result));
+    CHECK(result == PROXY_UPSTREAM_OK);
+    pthread_join(server_thread, NULL);
+    CHECK(atomic_load(&server.requests_received) == 1);
+
+    proxy_upstream_disconnect(&upstream);
+    pthread_mutex_destroy(&lock.mutex);
+    return true;
+}
+
+static bool test_malformed_and_truncated_downstream_traffic(void)
+{
+    connector_t connector = {0};
+    atomic_init(&connector.attempt_count, 0);
+    atomic_init(&connector.connection_count, 0);
+    test_lock_t lock;
+    proxy_upstream_t upstream;
+    initialize_upstream(&upstream, &lock, &connector);
+
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    session_thread_t truncated = {
+        .socket_fd = pair[1],
+        .upstream = &upstream,
+    };
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, session_main, &truncated) == 0);
+    const uint8_t partial_header[] = {0x00, 0x01, 0x00};
+    CHECK(modbus_tcp_send_all(pair[0], partial_header, sizeof(partial_header),
+                              NULL) == MODBUS_TCP_IO_OK);
+    close(pair[0]);
+    pthread_join(thread, NULL);
+    CHECK(truncated.result == PROXY_SESSION_CLIENT_RECEIVE_FAILED);
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    session_thread_t malformed = {
+        .socket_fd = pair[1],
+        .upstream = &upstream,
+    };
+    CHECK(pthread_create(&thread, NULL, session_main, &malformed) == 0);
+    const uint8_t invalid_length[] = {0, 1, 0, 0, 0, 1, 1};
+    CHECK(modbus_tcp_send_all(pair[0], invalid_length, sizeof(invalid_length),
+                              NULL) == MODBUS_TCP_IO_OK);
+    pthread_join(thread, NULL);
+    close(pair[0]);
+    CHECK(malformed.result == PROXY_SESSION_CLIENT_RECEIVE_FAILED);
+    CHECK(atomic_load(&connector.attempt_count) == 0);
+
+    pthread_mutex_destroy(&lock.mutex);
+    return true;
+}
+
+static bool test_repeated_and_abrupt_downstream_disconnects(void)
+{
+    enum { SESSION_COUNT = 200 };
+    connector_t connector = {0};
+    atomic_init(&connector.attempt_count, 0);
+    atomic_init(&connector.connection_count, 0);
+    test_lock_t lock;
+    proxy_upstream_t upstream;
+    initialize_upstream(&upstream, &lock, &connector);
+
+    for (int index = 0; index < SESSION_COUNT; ++index) {
+        int pair[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        session_thread_t session = {
+            .socket_fd = pair[1],
+            .upstream = &upstream,
+        };
+        pthread_t thread;
+        CHECK(pthread_create(&thread, NULL, session_main, &session) == 0);
+        close(pair[0]);
+        pthread_join(thread, NULL);
+        CHECK(session.result == PROXY_SESSION_CLIENT_EOF);
+    }
+    CHECK(atomic_load(&connector.attempt_count) == 0);
+
     pthread_mutex_destroy(&lock.mutex);
     return true;
 }
@@ -411,6 +612,7 @@ static bool test_disconnect_while_receiving_no_replay(void)
                          &server) == 0);
 
     connector_t connector = {.port = port};
+    atomic_init(&connector.attempt_count, 0);
     atomic_init(&connector.connection_count, 0);
     test_lock_t lock;
     proxy_upstream_t upstream;
@@ -507,6 +709,14 @@ int main(void)
          test_concurrent_downstream_clients},
         {"stale disconnect is not replayed and next transaction reconnects",
          test_stale_disconnect_no_replay_then_reconnect},
+        {"initial refusal fails and a later transaction recovers",
+         test_initial_refusal_then_later_recovery},
+        {"fragmented upstream response is reassembled",
+         test_fragmented_upstream_response},
+        {"malformed and truncated downstream traffic is rejected",
+         test_malformed_and_truncated_downstream_traffic},
+        {"repeated and abrupt downstream disconnects close cleanly",
+         test_repeated_and_abrupt_downstream_disconnects},
         {"disconnect while receiving is not replayed",
          test_disconnect_while_receiving_no_replay},
         {"disconnect while sending is not replayed",

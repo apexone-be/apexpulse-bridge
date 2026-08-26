@@ -14,6 +14,7 @@ add_library(modbus_proxy_core STATIC
     "${CORE_DIR}/modbus_tcp.c"
     "${CORE_DIR}/proxy_upstream.c"
     "${CORE_DIR}/proxy_session.c"
+    "${CORE_DIR}/proxy_client_admission.c"
 )
 target_include_directories(modbus_proxy_core PUBLIC "${CORE_DIR}/include")
 target_compile_definitions(modbus_proxy_core PRIVATE _POSIX_C_SOURCE=200809L)
@@ -23,6 +24,15 @@ add_executable(test_modbus_tcp test_modbus_tcp.c)
 target_link_libraries(test_modbus_tcp PRIVATE modbus_proxy_core)
 target_compile_options(test_modbus_tcp PRIVATE -Wall -Wextra -Werror -Wpedantic)
 add_test(NAME modbus_tcp_framing COMMAND test_modbus_tcp)
+
+add_executable(test_client_admission test_client_admission.c)
+target_link_libraries(test_client_admission PRIVATE modbus_proxy_core
+                                                      Threads::Threads)
+target_compile_definitions(test_client_admission PRIVATE
+                           _POSIX_C_SOURCE=200809L)
+target_compile_options(test_client_admission PRIVATE -Wall -Wextra -Werror
+                                                     -Wpedantic)
+add_test(NAME client_admission COMMAND test_client_admission)
 
 add_executable(test_proxy_integration test_proxy_integration.c)
 target_link_libraries(test_proxy_integration PRIVATE modbus_proxy_core Threads::Threads)

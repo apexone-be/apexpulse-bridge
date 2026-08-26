@@ -6,379 +6,244 @@ longer-term plans. Future behavior described here is not necessarily implemented
 
 ## Purpose
 
-APEXpulse is currently an iOS-only application that communicates with Marstek batteries over local Modbus TCP, either directly or using a Home Assistant Modbus TCP proxy. Both of those paths remain supported, and the Bridge must remain optional.
+APEXpulse communicates with Marstek batteries over local Modbus TCP, either
+directly or through a proxy. Direct access remains supported and the Bridge is
+optional.
 
-The longer-term Bridge architecture is intended to address three limitations:
+The Bridge begins with a reliable local proxy and may later add collection,
+storage, synchronization, management, updates, and optional remote access. It
+addresses three limitations:
 
-1. Marstek batteries currently support only one Modbus TCP client connection at a time, preventing multiple clients such as APEXpulse and Home Assistant from communicating with the battery independently.
-2. APEXpulse itself must be running to collect observations and history.
-3. APEXpulse currently needs to be on the same local network as the battery.
-
-The Bridge begins with a reliable local proxy and may later add independent
-collection, storage, synchronization, and optional remote-access services around
-that proxy.
-
-Overview of how AxP Bridge solves the 3 current limitations of APEXpulse:
+1. A Marstek battery supports only one Modbus TCP client connection at a time.
+2. APEXpulse must otherwise remain running to collect observations and history.
+3. APEXpulse normally needs to be on the battery's local network.
 
 ```text
-Limitation 1: Single-client battery limitation → Proxy
-Limitation 2: App must remain running          → Collector
-Limitation 3: Local-network requirement        → Remote/cloud access
+Single-client battery limitation -> transparent proxy
+App must remain running          -> future collector
+Local-network requirement        -> future optional remote access
 ```
+
+## One Bridge, one battery
+
+One physical APEXpulse Bridge supports exactly one Marstek battery.
+
+```text
+Multiple local Modbus clients
+             |
+             v
+       APEXpulse Bridge :502
+             |
+             | one serialized persistent connection
+             v
+       One Marstek battery :configured-port
+```
+
+Deploy another physical Bridge for another battery. The firmware does not use
+battery endpoint arrays, alternate downstream ports, or Modbus-level routing.
+
+This is a deliberate product and reliability decision:
+
+- every Bridge uses the standard Modbus TCP port 502;
+- configuration contains one unambiguous battery address;
+- socket and task use is predictable on the current ESP32 hardware;
+- failures and diagnostics map directly to one physical battery;
+- deployment and discovery have a straightforward one-to-one identity;
+- socket headroom remains available for future Bridge services.
+
+Multiple consumers can still access the battery concurrently. Home Assistant,
+APEXpulse on several devices, and other standard Modbus TCP clients connect to
+the Bridge rather than opening competing connections directly to the battery.
+The Bridge serializes their complete transactions through its single upstream
+connection.
 
 ## Architectural principles
 
-- The transparent Modbus TCP proxy is core infrastructure and the central battery
-  communication layer.
-- Local clients use standard Modbus TCP. They do not need a Bridge-specific
-  protocol to communicate with a battery.
-- Requests targeting one battery are serialized.
-- Independent batteries should be able to operate concurrently.
-- History collection, cloud relays, and other internal services use the same
-  proxy arbitration path as external clients.
-- Proxy operation remains independent of history, analytics, cloud storage, and
-  APEXpulse-specific battery semantics.
-- Local operation never depends on cloud availability.
+- The transparent Modbus TCP proxy is core infrastructure and the central
+  battery communication layer.
+- One physical Bridge owns one battery connection.
+- Local clients use standard Modbus TCP and connect on port 502.
+- Complete requests to the battery are serialized.
 - An uncertain upstream transaction is never replayed automatically.
-- Additional Bridge services are clients of the proxy, not extensions of its transaction path.
+- Proxy operation remains independent of battery semantics, history, analytics,
+  cloud storage, and APEXpulse-specific protocols.
+- Local operation never depends on cloud availability.
+- Future internal services must use the same proxy arbitration path as external
+  clients and must not bypass connection management.
 
 ## Current implementation
 
-### Topology
+### Hardware and configuration
 
-The current firmware exposes one Marstek battery through one local Modbus TCP
-listener:
+The firmware targets the classic ESP32 and has been run on an ESP32-D0WD-V3 with
+4 MB flash and no PSRAM. Wi-Fi and battery settings currently come from ignored
+compile-time `main/config.h`:
 
-```text
-APEXpulse / Home Assistant / other Modbus TCP clients
-                         |
-                         v
-              APEXpulse Bridge :502
-                         |
-                         v
-                Marstek battery :502
+```c
+#define APEXPULSE_WIFI_SSID "..."
+#define APEXPULSE_WIFI_PASSWORD "..."
+#define APEXPULSE_MARSTEK_IPV4 "192.168.1.100"
+#define APEXPULSE_MARSTEK_PORT 502
+#define APEXPULSE_UPSTREAM_TIMEOUT_MS 10000
 ```
 
-The firmware currently targets the classic ESP32 and uses compile-time Wi-Fi and
-battery configuration from `main/config.h`.
+The local listener port is fixed at 502. The firmware validates the upstream
+IPv4 address, upstream port, listener creation, bind, and listen operation before
+proxy startup succeeds.
 
 ### Proxy behavior
 
-The current proxy:
+The ESP-IDF adapter owns:
 
-- listens for multiple downstream TCP client connections;
-- creates an independent FreeRTOS task for each client session;
-- maintains one shared persistent upstream battery socket;
-- uses a FreeRTOS mutex to serialize complete upstream transactions;
-- parses the MBAP header to frame complete Modbus TCP ADUs;
-- accepts ADUs up to the standard 260-byte maximum;
-- handles TCP fragmentation and partial sends;
-- forwards request and response ADUs unchanged;
-- preserves transaction ID, protocol ID, unit ID, function code, and payload;
-- records client, upstream, transaction, length, wait, and timing information in
-  ESP logs.
+- one local listener socket and listener task;
+- up to four admitted downstream sockets and one task per client session;
+- one persistent upstream battery socket;
+- one FreeRTOS mutex that covers a complete upstream request and response;
+- one thread-safe downstream admission pool;
+- lwIP socket setup, monotonic timing, logging, and diagnostics.
 
-The upstream socket is established when needed and retained between successful
-transactions. Connection, send, or receive failure invalidates the socket. A
-later transaction can establish a new connection.
+The four-client limit prevents downstream churn from exhausting the lwIP socket
+table. Downstream sockets use TCP keepalive to detect abandoned peers and a send
+timeout to prevent a blocked response from retaining a client slot indefinitely.
+The tracked configuration provides 16 lwIP sockets. Normal proxy use is bounded
+to six sockets:
 
-The failed transaction is not automatically replayed. This is especially
-important for writes because the Bridge may not know whether the battery executed
-a command before the connection failed. The affected downstream connection is
-closed instead of receiving a fabricated response.
+```text
+1 listener + 1 upstream + 4 downstream = 6 proxy sockets
+```
 
-### Component boundaries
+The remaining capacity is reserved for future services and transient networking.
+`SO_LINGER` is not used as the normal close policy.
 
-Portable code under `components/modbus_proxy_core` owns:
+### Portable proxy core
 
-- Modbus TCP framing;
-- exact receive and complete-send behavior;
+Code under `components/modbus_proxy_core` owns:
+
+- MBAP parsing and complete Modbus TCP ADU framing;
+- exact receive and complete-send behavior across arbitrary TCP boundaries;
+- the standard 260-byte ADU maximum;
 - downstream session processing;
-- serialized upstream transaction handling;
-- upstream failure and reconnect semantics.
+- serialized upstream transactions;
+- persistent upstream reuse;
+- upstream failure invalidation and later reconnection;
+- thread-safe downstream admission accounting.
 
-The ESP-IDF application under `main` supplies:
+The proxy forwards request and response ADUs unchanged. Transaction ID, protocol
+ID, unit ID, function code, and payload are preserved.
 
-- NVS initialization required by Wi-Fi;
-- Wi-Fi station setup and reconnection;
-- BSD/lwIP listener and upstream sockets;
-- FreeRTOS tasks and mutex;
-- monotonic timing and ESP logging;
-- temporary compile-time configuration.
+If upstream connect, send, or receive fails, the current transaction fails and
+the affected downstream session closes. Send or receive failure invalidates the
+upstream socket. A later client transaction may create a new connection, but the
+uncertain request is never replayed.
 
-The portable boundary allows framing, concurrency, routing, and failure behavior
-to be tested on a development host without ESP32 hardware.
+### Diagnostics
 
-## Multiple battery endpoints
+Runtime log diagnostics are implemented. A compact summary is emitted every 60
+seconds with:
 
-**Status: decided architecture; next implementation milestone.**
+- reset reason and uptime;
+- current and minimum free heap;
+- Wi-Fi disconnect and reconnect counts;
+- downstream connection, disconnection, active, peak, and rejected counts;
+- accept failures and socket-exhaustion accept failures;
+- upstream connected state, connection attempts, successful connections,
+  failures, and transaction errors;
+- successful transaction count;
+- age of the last processed request and successful transaction.
 
-Each configured battery will have one independent local Modbus TCP proxy endpoint
-and port:
+Transaction logs retain transaction ID, function, request/response lengths,
+queue wait time, upstream response time, and total request time. Counters are in
+RAM and reset at boot.
 
-```text
-Bridge :502  -> Battery A :502
-Bridge :5502 -> Battery B :502
-Bridge :5503 -> Battery C :502
-```
+## Future history collection
 
-The exact local ports are configurable. Each endpoint owns its own:
+**Status: decided subsystem boundary; not implemented.**
 
-- local listener and port;
-- upstream host and port;
-- persistent upstream socket;
-- transaction mutex or queue;
-- reconnect state;
-- diagnostics and statistics.
-
-Requests to the same battery remain serialized. Requests to different batteries
-can proceed concurrently. A failure or timeout involving one battery must not
-unnecessarily block or disturb another endpoint.
-
-The current single-upstream implementation is expected to evolve into multiple
-instances of the same endpoint abstraction rather than being replaced by an
-unrelated proxy architecture.
-
-## History collection
-
-**Status: decided subsystem boundary; future implementation.**
-
-History collection is independent from the proxy. It owns its own:
-
-- polling schedules;
-- Modbus addresses and register lists;
-- sampling intervals;
-- filters;
-- aggregation and downsampling policy;
-- retention and storage policy.
-
-The collector acts as another client of the local proxy:
+History collection remains independent from the proxy. It will own its polling,
+register selection, sampling, filtering, aggregation, retention, and storage
+policy. The collector behaves as another client of the one local proxy:
 
 ```text
-History collector
-       |
-       v
-localhost:502 / :5502 / :5503
-       |
-       v
-Modbus TCP proxy endpoints
-       |
-       v
-Marstek batteries
+History collector -> localhost:502 -> proxy arbitration -> battery
 ```
 
-A literal TCP loopback connection is currently preferred because it forces the
-collector through exactly the same arbitration and connection-management path as
-APEXpulse, Home Assistant, and other clients. If an internal API is introduced
-later for efficiency, it must preserve the same arbitration semantics and must
-not bypass the proxy.
+A literal loopback connection is currently preferred because it guarantees the
+same arbitration and connection-management path as APEXpulse, Home Assistant,
+and other clients. If an internal API is introduced for efficiency, it must
+preserve the same serialization semantics.
 
-Stopping, disabling, or crashing the collector must not affect normal proxy
-operation.
+Stopping or disabling the collector must not affect ordinary proxy operation.
 
-## History storage
+## Future history storage and timekeeping
 
 **Status: direction decided; format and retention undecided.**
 
-The Bridge initially acts as an acquisition and history buffer rather than
-necessarily becoming the permanent authoritative historical database. A possible
-retention hierarchy is:
+The Bridge may act as an acquisition and history buffer, with high-resolution
+recent observations and progressively reduced older data. APEXpulse may later
+synchronize those observations into its own persistent database.
 
-- high-resolution recent observations for hours;
-- lower-resolution history for days;
-- significant events retained longer.
+Future history timestamps normally use UTC from NTP/SNTP. The monotonic ESP32
+clock remains appropriate for proxy wait, timeout, and response durations.
 
-APEXpulse may later synchronize Bridge observations into its own persistent
-history database. Exact storage formats, aggregation rules, and retention periods
-have not been decided.
-
-## Timekeeping
-
-**Status: future collector requirement.**
-
-Normal timestamps use UTC obtained through NTP/SNTP after Wi-Fi connection. The
-monotonic ESP32 clock remains appropriate for elapsed durations such as proxy
-wait and response timing.
-
-If wall-clock time is temporarily unavailable, monotonic elapsed time may be kept
-until a UTC anchor becomes available. Samples from the same boot period could then
-be assigned UTC retrospectively. APEXpulse could also provide a UTC anchor if
-needed. This is a robustness fallback; normal operation should use NTP-derived
-UTC without a more elaborate time system.
-
-## Persistent configuration
+## Persistent configuration and provisioning
 
 **Status: future implementation.**
 
-Compile-time `main/config.h` is temporary. Firmware and user configuration will
-be separated, likely using ESP32 NVS for persistent configuration including:
+Compile-time `main/config.h` is temporary. Persistent configuration will contain
+one battery address and upstream port, Wi-Fi settings, and settings for future
+Bridge services. It will not introduce multiple battery routing.
 
-- Wi-Fi settings;
-- battery upstream addresses and ports;
-- local proxy ports;
-- history collector configuration;
-- optional cloud configuration.
+APEXpulse should eventually be the normal management UI. BLE provisioning is the
+preferred direction; a temporary Wi-Fi access point remains an alternative.
 
-APEXpulse should eventually be the normal management and configuration UI for
-the Bridge.
+APEXpulse can already discover Bridge instances through a network scan for the
+standard Modbus TCP port 502. Bonjour/mDNS may later provide explicit Bridge
+identity and management-service metadata.
 
-## Discovery and provisioning
+## Future management, OTA, and cloud services
 
-**Status: planned; provisioning protocol not finalized.**
+A local management API may expose Bridge identity, firmware version, uptime,
+reset reason, the configured battery, upstream state, proxy statistics, network
+state, and future collector/storage state. The existing serial-log diagnostics
+remain separate from that future API.
 
-### Discovery
+OTA is required before appliance-style deployment. Update design must provide
+firmware authenticity and integrity.
 
-APEXpulse can already discover Bridge instances using its existing Modbus TCP
-network scan, which detects devices listening on port 502. Note that this doesn't work for proxies, such as AxP Bridge or the HA Modbus TCP Proxy, which can run on abbritary ports such as 5502, 5503, etc. 
-
-The Bridge may additionally advertise itself using Bonjour/mDNS. This would provide
-explicit Bridge identification without requiring a network-wide port scan and could
-expose Bridge-specific metadata or management-service discovery in the future.
-
-mDNS is therefore an enhancement to discovery, not a prerequisite for APEXpulse
-to find a Bridge.
-
-### Provisioning
-
-The preferred direction is BLE provisioning directly from APEXpulse. A temporary
-Wi-Fi access point with a captive setup page remains an alternative. The exact
-provisioning protocol has not been finalized.
-
-## Management and diagnostics
-
-**Status: future implementation.**
-
-A local management API should eventually expose information such as:
-
-- Bridge identity and firmware version;
-- uptime and reboot reason;
-- configured battery endpoints;
-- battery connection state;
-- proxy statistics and communication failures;
-- collector and storage state;
-- network state.
-
-APEXpulse should be the main UI. A small local web interface may exist for
-diagnostics, recovery, Wi-Fi reset, restart, or factory reset, but should not
-become a second full configuration application.
-
-## OTA firmware updates
-
-**Status: required before end-user appliance use; not implemented.**
-
-Routine users should not need USB flashing. OTA design must include firmware
-authenticity and integrity. Secure updates become particularly important before
-cloud-based remote control is introduced.
-
-## Optional cloud architecture
-
-Cloud functionality is optional. Local APEXpulse access, Home Assistant, other
-local clients, proxy operation, local collection, and local buffering must never
-depend on Internet or cloud availability.
-
-### Cloud history
-
-The intended direction is asynchronous batch synchronization:
+Cloud functionality is optional. Local clients, proxy operation, collection,
+and buffering must never depend on Internet availability. One future secure
+outbound Bridge connection may support history synchronization or remote access:
 
 ```text
-Bridge collector
-      -> local history buffer
-      -> authenticated HTTPS/TLS batch upload
-      -> cloud storage
-      -> APEXpulse
+APEXpulse -> cloud -> outbound Bridge connection -> local proxy -> battery
 ```
 
-Internet outages result in continued local buffering and later synchronization,
-not loss of local Bridge functionality.
-
-### Remote live access
-
-APEXpulse Bridge must not require or support exposing its local Modbus TCP endpoints directly to the public Internet for remote access. The intended model
-uses a persistent secure outbound connection initiated by the Bridge:
-
-```text
-APEXpulse
-    -> cloud service
-    -> secure outbound Bridge connection
-    -> Bridge remote relay
-    -> local Modbus TCP proxy
-    -> battery
-```
-
-The remote relay behaves as another client of the local proxy. It must not bypass
-proxy serialization or battery connection management.
+Remote services behave as clients of the same one-battery proxy. The local
+Modbus service must not be exposed directly to the public Internet.
 
 ## Security
 
-**Status: required design work before remote writes.**
-
-Secure remote operations require at least:
-
-- unique Bridge identity;
-- authenticated encrypted transport;
-- secure pairing;
-- authorization for remote operations;
-- replay protection;
-- remote-access revocation;
-- rate limiting;
-- an audit trail for remote writes;
-- secure OTA updates.
-
-No inbound Internet-facing Modbus service should be required.
+Secure remote operation requires unique Bridge identity, authenticated encrypted
+transport, secure pairing, authorization, replay protection, revocation, rate
+limiting, auditability for writes, and secure OTA. This work is not implemented.
 
 ## Home Assistant
 
-Home Assistant is an important Modbus TCP client, not an architectural
-dependency. Basic interoperability requires no custom integration: Home Assistant
-points its normal Modbus configuration at the appropriate Bridge IP address and
-port.
-
-A future Home Assistant-specific integration may expose additional Bridge
-features but remains optional. A future Linux or HAOS implementation of related
-proxy or collector functionality also remains possible; the ESP32 Bridge does not
-depend on Home Assistant.
-
-## Hardware direction
-
-Current proxy development and validation use:
-
-- ESP32-D0WD-V3;
-- dual-core 240 MHz CPU;
-- 4 MB flash;
-- no PSRAM.
-
-This is sufficient for the current proxy proof of concept. A likely future
-packaged-hardware direction is an ESP32-S3-class device with substantially more
-flash and PSRAM; approximately 16 MB flash and 8 MB PSRAM is a sensible target.
-
-CPU performance is not currently expected to be the primary constraint. Flash
-capacity, working RAM, networking reliability, OTA support, provisioning, and
-maintainability are more important. The architecture should not depend
-unnecessarily on one exact development board.
-
-## Product direction
-
-Public firmware for DIY flashing and a preconfigured, tested commercial Bridge
-are compatible approaches. Local Bridge functionality should not require a cloud
-subscription.
-
-An optional APEXpulse Cloud offering may eventually include APEXpulse Pro and
-services such as remote access, cloud history, notifications, and related cloud
-features. Pricing is a product decision and is not part of this architecture.
+Home Assistant is an important standard Modbus TCP client, not an architectural
+dependency. It points its normal Modbus configuration to the Bridge IPv4 address
+and port 502. No custom integration is required for basic interoperability.
 
 ## Development sequence
 
-This sequence is current guidance, not a version-number commitment:
+This sequence is guidance, not a version commitment:
 
-1. Complete sustained validation of the current single-battery proxy.
-2. Add multiple independent battery proxy endpoints.
-3. Replace compile-time configuration with persistent configuration.
-4. Add discovery and user-friendly provisioning.
-5. Add local management and diagnostics.
-6. Add OTA firmware updates.
-7. Add the independent history collector.
-8. Add persistent local history buffering.
-9. Add history synchronization with APEXpulse.
-10. Add optional cloud history synchronization.
-11. Add optional secure remote live access and control.
-12. Add alerts and additional cloud services.
+1. Continue sustained reliability and client-churn validation of the one-battery
+   proxy.
+2. Replace compile-time settings with persistent one-battery configuration.
+3. Add discovery and user-friendly provisioning.
+4. Add a local management API.
+5. Add OTA firmware updates.
+6. Add the independent history collector and local buffering.
+7. Add history synchronization with APEXpulse.
+8. Add optional cloud history and secure remote access.
+9. Add alerts and additional optional services.
