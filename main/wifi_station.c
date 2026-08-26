@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <string.h>
 
+#include "bridge_discovery.h"
 #include "config.h"
 #include "diagnostics.h"
 #include "esp_check.h"
@@ -33,6 +34,7 @@ static void wifi_event_handler(void *argument, esp_event_base_t event_base,
         esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *got_ip = event_data;
+        const bool reconnected = reconnect_pending;
         if (reconnect_pending) {
             bridge_diagnostics_increment(BRIDGE_DIAGNOSTIC_WIFI_RECONNECT);
             ESP_LOGI(TAG, "Wi-Fi reconnected, address=" IPSTR,
@@ -42,6 +44,7 @@ static void wifi_event_handler(void *argument, esp_event_base_t event_base,
             ESP_LOGI(TAG, "Wi-Fi connected, address=" IPSTR,
                      IP2STR(&got_ip->ip_info.ip));
         }
+        bridge_discovery_log_network(reconnected, &got_ip->ip_info.ip);
         xEventGroupSetBits(wifi_events, WIFI_CONNECTED_BIT);
     }
 }

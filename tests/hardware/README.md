@@ -59,8 +59,14 @@ seconds. The summary includes:
 - current upstream-connected state;
 - upstream connection attempts, successful connections, failures, and
   transaction errors;
-- successfully completed transaction count;
-- age of the last processed request and successful transaction.
+- successful upstream request/response exchange count;
+- age of the last logged transaction attempt and successful upstream exchange.
+
+`upstream_connected` is the last-known state rather than an active health probe;
+an idle stale socket is detected by the next transaction. `tx_ok` confirms a
+successful upstream exchange, not delivery to a downstream client that may have
+disappeared. Connection and disconnection totals include accepted sockets that
+are immediately rejected or closed during setup.
 
 Counters are RAM-only and restart at zero after a reboot. During a soak test,
 watch for:
@@ -91,6 +97,40 @@ and whether manual intervention was required.
 5. Poll through the Bridge with APEXpulse and Home Assistant simultaneously.
 6. Confirm both clients receive correct data and upstream transaction logs remain
    serialized.
+
+### Stable identity and mDNS discovery
+
+1. Record the startup `id=...`, `hostname=axpbridge-<bridge-id>.local`, and
+   acquired `ipv4=...` values.
+2. From another device on the same LAN, resolve the recorded hostname and confirm
+   it returns the Bridge IPv4 address. On macOS, use
+   `dns-sd -G v4 axpbridge-<bridge-id>.local`.
+3. Browse `dns-sd -B _apexpulse-bridge._tcp local` and confirm an instance
+   matching this Bridge ID appears.
+4. Resolve that instance with:
+
+   ```sh
+   dns-sd -L '<instance-name>' _apexpulse-bridge._tcp local
+   ```
+
+   Confirm port 502, the stable hostname, and TXT `id=<bridge-id>`.
+5. Connect a generic Modbus TCP client to the `.local` hostname on port 502 and
+   confirm ordinary proxy operation without an APEXpulse-specific protocol.
+6. Reboot the Bridge. Confirm the ID and hostname are unchanged, the current IPv4
+   address is logged, hostname resolution and DNS-SD advertisement return, and
+   Modbus operation resumes.
+7. Cause the DHCP lease/address to change, then reconnect Wi-Fi. Confirm the
+   `Bridge network reconnected` log retains the same ID and hostname with the new
+   IPv4 address. Confirm `.local` resolution updates, DNS-SD still resolves to
+   port 502, and Modbus clients can reconnect using the unchanged hostname.
+8. Confirm any mDNS initialization/configuration error is clearly logged while
+   the listener on port 502 and direct-IP Modbus operation still work.
+9. After a later firmware update, confirm the factory-derived ID and hostname
+   remain unchanged.
+
+Actual multicast propagation, resolver behavior, DNS-SD visibility, and recovery
+after interface/address changes require hardware and LAN validation; host tests
+cover only deterministic identity and hostname generation.
 
 ### Four-client admission and socket headroom
 
@@ -127,6 +167,10 @@ and whether manual intervention was required.
 7. Avoid write requests during failure injection unless uncertain execution is
    acceptable.
 
+Serial logs alone cannot conclusively prove that an uncertain request was not
+transmitted twice or whether the battery executed it. Use an upstream packet
+capture or instrumented test server for conclusive no-replay validation.
+
 ### Socket-exhaustion recovery
 
 1. Run the admission and churn tests while also exercising any other enabled
@@ -139,10 +183,13 @@ and whether manual intervention was required.
 
 ## Host-side automated coverage
 
-The CTest suite uses local sockets and fake Modbus servers to cover MBAP framing,
+The CTest suite covers deterministic Bridge identity and hostname generation. It
+also uses local sockets and fake Modbus servers to cover MBAP framing,
 fragmentation, partial sends, malformed/truncated traffic, concurrent clients,
 single-upstream serialization and routing, admission accounting, client churn,
-connection refusal, upstream failure, no replay, and later reconnection.
+connection refusal, upstream failure, no replay, and later reconnection. It does
+not exercise ESP-IDF task creation, lwIP keepalive, actual mDNS multicast, or
+hardware descriptor reclamation.
 
 Run it from the repository root:
 

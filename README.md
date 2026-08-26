@@ -24,6 +24,10 @@ APEXpulse / Home Assistant / other Modbus TCP clients
 
 Every Bridge listens on the standard Modbus TCP port 502. The upstream battery
 IPv4 address and port are configured locally. Deploy one Bridge for each battery.
+Each Bridge derives a stable identity from its factory MAC address and advertises
+`axpbridge-<bridge-id>.local` on the LAN. Generic Modbus TCP clients may use that
+hostname; APEXpulse may discover Bridges through the
+`_apexpulse-bridge._tcp` DNS-SD service.
 
 This deliberate one-to-one design provides predictable socket usage, simple
 configuration and deployment, and a straightforward mapping between a physical
@@ -36,6 +40,7 @@ The current firmware:
 
 - runs on the ESP32-D0WD-V3 development board with 4 MB flash and no PSRAM;
 - connects to Wi-Fi using temporary compile-time configuration;
+- provides a stable `.local` hostname and best-effort mDNS/DNS-SD discovery;
 - listens for Modbus TCP clients on port 502;
 - admits up to four simultaneous downstream clients;
 - uses TCP keepalive to recover slots held by abandoned clients;
@@ -57,10 +62,11 @@ determined, and long-term reliability remains under investigation.
 
 ## Roadmap
 
-Later work may include persistent configuration, discovery and provisioning, a
+Later work may include persistent configuration, provisioning, a
 management API, OTA, history collection, and optional cloud services. These
-services will build on the one-Bridge/one-battery model and must share the same
-proxy arbitration path rather than bypassing it.
+services will build on the one-Bridge/one-battery model. Any future service that
+communicates with the battery must use the same proxy arbitration path rather
+than bypassing it.
 
 See [Architecture](docs/architecture.md) for the detailed design and longer-term
 decisions.
@@ -102,10 +108,11 @@ connection, and four downstream clients.
 
 ## Testing
 
-The framing, upstream transaction, session, and client-admission code is portable
-C. Host tests use local sockets and fake Modbus servers to exercise fragmented
-I/O, malformed messages, disconnects, reconnection, client churn, concurrency,
-serialization, admission accounting, and response routing:
+The identity generation, framing, upstream transaction, session, and
+client-admission code is portable C. Host tests exercise deterministic identity
+and hostname generation and use local sockets and fake Modbus servers to cover
+fragmented I/O, malformed messages, disconnects, reconnection, client churn,
+concurrency, serialization, admission accounting, and response routing:
 
 ```sh
 cmake -S tests -B build-host

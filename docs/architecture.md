@@ -51,6 +51,10 @@ This is a deliberate product and reliability decision:
 - deployment and discovery have a straightforward one-to-one identity;
 - socket headroom remains available for future Bridge services.
 
+The one-to-one product model is independent of the processor used by future
+production hardware. The classic ESP32 is the current implementation and test
+platform, not a permanent hardware requirement.
+
 Multiple consumers can still access the battery concurrently. Home Assistant,
 APEXpulse on several devices, and other standard Modbus TCP clients connect to
 the Bridge rather than opening competing connections directly to the battery.
@@ -68,8 +72,9 @@ connection.
 - Proxy operation remains independent of battery semantics, history, analytics,
   cloud storage, and APEXpulse-specific protocols.
 - Local operation never depends on cloud availability.
-- Future internal services must use the same proxy arbitration path as external
-  clients and must not bypass connection management.
+- Future internal services that communicate with the battery must use the same
+  proxy arbitration path as external clients and must not bypass connection
+  management.
 
 ## Current implementation
 
@@ -90,6 +95,14 @@ compile-time `main/config.h`:
 The local listener port is fixed at 502. The firmware validates the upstream
 IPv4 address, upstream port, listener creation, bind, and listen operation before
 proxy startup succeeds.
+
+The Bridge derives a stable 12-hexadecimal-character identifier from the full
+factory base MAC address. Its deterministic hostname is
+`axpbridge-<bridge-id>`. After Wi-Fi obtains an IPv4 address, the firmware starts
+mDNS and advertises both `axpbridge-<bridge-id>.local` and an
+`_apexpulse-bridge._tcp` DNS-SD service on port 502 with TXT metadata
+`id=<bridge-id>`. mDNS failure is logged but does not prevent proxy operation.
+The mDNS component follows network-interface changes after Wi-Fi reconnects.
 
 ### Proxy behavior
 
@@ -114,6 +127,11 @@ to six sockets:
 
 The remaining capacity is reserved for future services and transient networking.
 `SO_LINGER` is not used as the normal close policy.
+
+The selected mDNS component uses its default raw-lwIP networking backend rather
+than a BSD socket, so it does not change the proxy's six-socket bound or consume
+one of `CONFIG_LWIP_MAX_SOCKETS`. It still consumes heap and lwIP protocol state,
+which must be included in hardware soak validation.
 
 ### Portable proxy core
 
@@ -148,8 +166,8 @@ seconds with:
 - accept failures and socket-exhaustion accept failures;
 - upstream connected state, connection attempts, successful connections,
   failures, and transaction errors;
-- successful transaction count;
-- age of the last processed request and successful transaction.
+- successful upstream request/response exchange count;
+- age of the last logged transaction attempt and successful upstream exchange.
 
 Transaction logs retain transaction ID, function, request/response lengths,
 queue wait time, upstream response time, and total request time. Counters are in
@@ -171,6 +189,11 @@ A literal loopback connection is currently preferred because it guarantees the
 same arbitration and connection-management path as APEXpulse, Home Assistant,
 and other clients. If an internal API is introduced for efficiency, it must
 preserve the same serialization semantics.
+
+A loopback collector would consume one of the downstream admission slots plus
+both a local client socket and its accepted proxy socket. Client limits and total
+socket budgeting must therefore be revisited before enabling the collector; the
+current six-socket proxy bound does not include future internal clients.
 
 Stopping or disabling the collector must not affect ordinary proxy operation.
 
@@ -196,9 +219,11 @@ Bridge services. It will not introduce multiple battery routing.
 APEXpulse should eventually be the normal management UI. BLE provisioning is the
 preferred direction; a temporary Wi-Fi access point remains an alternative.
 
-APEXpulse can already discover Bridge instances through a network scan for the
-standard Modbus TCP port 502. Bonjour/mDNS may later provide explicit Bridge
-identity and management-service metadata.
+Generic Modbus TCP clients can use the stable
+`axpbridge-<bridge-id>.local` hostname. APEXpulse may discover Bridge instances
+through the advertised `_apexpulse-bridge._tcp` DNS-SD service. This is generic
+mDNS/DNS-SD advertisement, not a proprietary requirement for Modbus clients.
+Future management services may add their own discovery metadata.
 
 ## Future management, OTA, and cloud services
 

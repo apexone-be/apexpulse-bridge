@@ -2,6 +2,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 
+#include "bridge_discovery.h"
 #include "diagnostics.h"
 #include "modbus_proxy_app.h"
 #include "wifi_station.h"
@@ -18,7 +19,13 @@ void app_main(void)
     ESP_ERROR_CHECK(error);
 
     ESP_ERROR_CHECK(bridge_diagnostics_start());
+    if (bridge_discovery_initialize() != ESP_OK) {
+        ESP_LOGW(TAG, "Stable Bridge identity and mDNS are unavailable");
+    }
     ESP_LOGI(TAG, "Starting APEXpulse Bridge Modbus TCP proxy");
     ESP_ERROR_CHECK(wifi_station_connect());
     ESP_ERROR_CHECK(modbus_proxy_start());
+    if (bridge_discovery_start() != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS discovery is unavailable; Modbus proxy will continue");
+    }
 }

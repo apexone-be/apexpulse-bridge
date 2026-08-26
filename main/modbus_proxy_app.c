@@ -23,7 +23,6 @@
 #include "proxy_session.h"
 #include "proxy_upstream.h"
 
-#define MODBUS_TCP_LISTEN_PORT 502
 #define LISTEN_BACKLOG 8
 #define DOWNSTREAM_CLIENT_LIMIT 4
 #define CLIENT_TASK_STACK_SIZE 4096
@@ -260,13 +259,13 @@ static esp_err_t prepare_listener(void)
 
     const struct sockaddr_in address = {
         .sin_family = AF_INET,
-        .sin_port = htons(MODBUS_TCP_LISTEN_PORT),
+        .sin_port = htons(MODBUS_PROXY_LISTEN_PORT),
         .sin_addr.s_addr = htonl(INADDR_ANY),
     };
     if (bind(listener, (const struct sockaddr *)&address, sizeof(address)) < 0 ||
         listen(listener, LISTEN_BACKLOG) < 0) {
         ESP_LOGE(TAG, "Unable to listen on port %u: errno=%d",
-                 (unsigned)MODBUS_TCP_LISTEN_PORT, errno);
+                 (unsigned)MODBUS_PROXY_LISTEN_PORT, errno);
         close(listener);
         return ESP_FAIL;
     }
@@ -281,7 +280,7 @@ static void listener_task(void *argument)
     uint32_t suppressed_accept_errors = 0;
 
     ESP_LOGI(TAG, "Listening on Modbus TCP port %u for battery %s:%u",
-             (unsigned)MODBUS_TCP_LISTEN_PORT, APEXPULSE_MARSTEK_IPV4,
+             (unsigned)MODBUS_PROXY_LISTEN_PORT, APEXPULSE_MARSTEK_IPV4,
              (unsigned)APEXPULSE_MARSTEK_PORT);
 
     for (;;) {

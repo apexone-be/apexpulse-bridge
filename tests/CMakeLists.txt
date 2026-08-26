@@ -9,6 +9,17 @@ find_package(Threads REQUIRED)
 enable_testing()
 
 set(CORE_DIR "${CMAKE_CURRENT_LIST_DIR}/../components/modbus_proxy_core")
+set(IDENTITY_DIR "${CMAKE_CURRENT_LIST_DIR}/../components/bridge_identity")
+
+add_library(bridge_identity STATIC "${IDENTITY_DIR}/bridge_identity.c")
+target_include_directories(bridge_identity PUBLIC "${IDENTITY_DIR}/include")
+target_compile_options(bridge_identity PRIVATE -Wall -Wextra -Werror -Wpedantic)
+
+add_executable(test_bridge_identity test_bridge_identity.c)
+target_link_libraries(test_bridge_identity PRIVATE bridge_identity)
+target_compile_options(test_bridge_identity PRIVATE -Wall -Wextra -Werror
+                                                        -Wpedantic)
+add_test(NAME bridge_identity COMMAND test_bridge_identity)
 
 add_library(modbus_proxy_core STATIC
     "${CORE_DIR}/modbus_tcp.c"
