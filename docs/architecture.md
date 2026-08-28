@@ -63,8 +63,8 @@ connection.
 
 ## Architectural principles
 
-- The transparent Modbus TCP proxy is core infrastructure and the central
-  battery communication layer.
+- The transparent Modbus TCP proxy is current core infrastructure and the
+  current battery communication layer.
 - One physical Bridge owns one battery connection.
 - Local clients use standard Modbus TCP and connect on port 502.
 - Complete requests to the battery are serialized.
@@ -75,6 +75,21 @@ connection.
 - Future internal services that communicate with the battery must use the same
   proxy arbitration path as external clients and must not bypass connection
   management.
+
+### Scope and future extensibility boundary
+
+The implemented product remains one Bridge, one Marstek battery, and Modbus TCP.
+The accepted history milestone remains a Marstek Venus E Gen 3 profile over
+Modbus TCP; no other vendor, device class, or protocol is promised here.
+
+Durable interfaces above device interpretation must nevertheless use semantic
+observations rather than Modbus addresses or ADUs. History storage, queries, and
+optional cloud consumers therefore do not depend on Marstek or Modbus. The
+current proxy, upstream transaction code, and initial discovery strategy remain
+concrete Modbus TCP features below that boundary. A future supported adapter
+could map a different device information model or transport into the same
+semantic observation contract without replacing history storage. No generic
+protocol-plugin runtime is required for the current implementation.
 
 ## Current implementation
 
@@ -184,9 +199,9 @@ APEXpulse. A fresh Bridge has no profile and its collector is disabled; proxy
 and mDNS behavior remain fully available.
 
 Successful external reads and low-priority background gap-filling reads feed
-one nonblocking validated observation pipeline. All battery work uses a central
-transaction boundary that owns the one persistent upstream connection,
-serialization, reconnect, timeout, and no-replay behavior. Foreground Modbus
+one nonblocking validated semantic-observation pipeline. All current battery
+work uses a central transaction boundary that owns the one persistent upstream
+connection, serialization, reconnect, timeout, and no-replay behavior. Foreground Modbus
 traffic has strict foreground admission priority; history may be incomplete or starved rather than
 increase client latency. The collector is not a loopback TCP client and does
 not consume a downstream admission slot or extra socket.

@@ -31,6 +31,11 @@ the current implementation are described in [architecture.md](architecture.md).
 
 ## Identity model
 
+“Battery” is the correct term for the current product and UI. At durable
+profile, identity, history, and cloud boundaries, the more general concept is
+one physical upstream device/system served by one Bridge. This distinction is a
+contract boundary, not a plan to support gateways containing multiple devices.
+
 The system keeps these concepts distinct:
 
 | Identity or state | Purpose | Changes when |
@@ -48,6 +53,12 @@ in registers `30304-30309` may be a suitable physical identity. That is an
 example, not a firmware-global rule. Each model-specific profile supplies a
 bounded, read-only identity recipe and normalization rules using primitives the
 Bridge already supports.
+
+The durable identity tuple is physical upstream identity, family/model identity,
+firmware/revision metadata, and current routing/transport endpoint. Only the
+first determines physical continuity. It need not be a MAC address, Modbus
+register value, IPv4 address, or TCP endpoint. Profile/adapter compatibility and
+semantic schema continuity are evaluated separately.
 
 A firmware version is metadata, not physical identity. A firmware update on the
 same battery does not pause collection or create an epoch. The Bridge appends a
@@ -121,9 +132,18 @@ independently of Bridge firmware and history storage format. They contain:
 - semantic sensor definitions and raw encodings;
 - model/family/generation and capability constraints;
 - a physical-identity read and normalization recipe;
-- bounded FC03 read blocks and field mappings;
+- a transport/protocol binding and adapter schema version;
+- a protocol-specific collection plan—initially bounded Modbus TCP FC03 read
+  blocks and field mappings;
 - cadence/freshness and exact-change/deadband policy;
 - profile/schema revisions and compatibility metadata.
+
+Common semantic, compatibility, identity, and policy metadata must not force
+every future adapter into Modbus register semantics. Adding a different
+transport or information model would require deliberate firmware adapter
+support and its own constrained profile primitives, but not a new semantic
+history or cloud contract. No such adapter or generic plugin system is part of
+the current milestone.
 
 A compatible update for the same physical battery retains the history epoch.
 It appends profile/schema transition metadata and leaves old schema mappings
@@ -139,7 +159,10 @@ and validation.
 ## Controlled DHCP rediscovery
 
 Rediscovery is a recovery mechanism for an already bound battery, not open-ended
-device adoption. When the cached route fails, the Bridge proceeds as follows:
+device adoption. The procedure below is specifically the accepted Marstek
+Modbus TCP strategy. It is not a universal discovery contract for every future
+transport or device class. When the cached route fails, the Bridge proceeds as
+follows:
 
 1. Invalidate/close the failed upstream session using the existing connection
    lifecycle and retry the last-known IPv4 route according to bounded reconnect
@@ -188,6 +211,12 @@ than one route produces the same identity, the Bridge must reject the ambiguous
 result rather than bind through another proxy. Product deployment should not
 attach two Bridges to one battery.
 
+Bridge discovery and upstream-device rediscovery remain separate. APEXpulse
+Bridge discovery uses `_apexpulse-bridge._tcp` independently of the upstream
+battery vendor. Current upstream rediscovery uses profile-driven Modbus TCP
+identity probing; another explicitly supported transport may need a different,
+bounded adapter-specific strategy.
+
 ### Battery replacement
 
 If a candidate has a different physical identity, the Bridge does not silently
@@ -215,6 +244,12 @@ Foreground local Modbus requests have strict foreground admission priority. Back
 is one transaction per grant and may be observably starved. No internal service
 creates a competing connection or bypasses arbitration. This is a conceptual
 boundary; a concrete C API is deliberately deferred.
+
+The current boundary may remain implemented in terms of a Modbus TCP socket and
+ADUs. Those details are below semantic observation ingestion. History and cloud
+must not consume ADUs directly, and a future supported transport adapter could
+publish the same semantic observations without sharing the Modbus socket
+implementation.
 
 ## Logical Bridge management operations
 

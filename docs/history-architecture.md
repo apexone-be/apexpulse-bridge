@@ -16,7 +16,8 @@ is recorded in [architecture.md](architecture.md).
 
 ## Product invariants
 
-- One physical Bridge serves exactly one physical battery.
+- One physical Bridge serves exactly one physical upstream device/system; the
+  current product supports one battery.
 - The Bridge remains a transparent Modbus TCP proxy on TCP port 502.
 - A factory-fresh Bridge has no battery collection profile and keeps its
   collector disabled.
@@ -29,8 +30,9 @@ is recorded in [architecture.md](architecture.md).
 - Local proxying and history work indefinitely without Internet or cloud.
 - Foreground Modbus traffic has strict foreground admission priority over history completeness.
 - No uncertain transaction is automatically replayed.
-- History is associated with stable physical battery continuity, not an IP
-  address, firmware version, app version, or compatible profile revision.
+- History is associated with stable physical upstream continuity (a battery in
+  the current product), not an IP address, firmware version, app version, or
+  compatible profile revision.
 - Every persisted history value must be unambiguously interpretable without access to the currently installed profile.
 
 ## Factory and runtime states
@@ -53,11 +55,13 @@ downstream clients.
 The subsystem has six independent layers:
 
 1. **Semantic history schema** — stable namespaced meanings and raw encodings.
-2. **Collection profile** — model-specific identity recipe, Modbus read blocks,
-   field mapping, cadence, deadband, and compatibility metadata.
+2. **Device-specific collection profile/adapter** — transport/protocol binding,
+   identity recipe, compatibility, collection plan, field mapping, cadence, and
+   deadband metadata. The initial adapter supports Modbus TCP/FC03 blocks.
 3. **Observation pipeline** — validates and normalizes foreground and background
-   responses into one logical observation stream.
-4. **Freshness scheduler** — decides which profile blocks are still due.
+   results into one transport-independent semantic observation stream.
+4. **Freshness scheduler** — decides which profile-defined collection units or
+   freshness groups are still due.
 5. **Battery transaction arbitration** — owns the persistent upstream session,
    priorities, reconnects, timeouts, and no-replay behavior.
 6. **History store** — change filtering output, coverage, time anchors, epochs,
@@ -67,14 +71,61 @@ Modbus addresses belong to collection profiles, not to the semantic history
 schema. Flash record encoding belongs to the history store, not to profiles.
 Profile version and storage-format version are independent.
 
+### Extensibility boundary
+
+The current implementation target remains concrete:
+
+```text
+Modbus TCP -> Marstek Venus E Gen 3 profile -> semantic observations -> history
+```
+
+The durable layering is:
+
+```text
+physical transport / protocol
+             |
+             v
+device-specific profile / firmware adapter
+             |
+             v
+validated semantic observations
+             |
+        +----+----+
+        |         |
+        v         v
+     history   optional cloud
+```
+
+Only the contracts above device-specific interpretation are generalized now.
+The transparent proxy and current transaction implementation remain
+Modbus-TCP-specific. The firmware does not need a universal protocol engine,
+runtime protocol plugins, or support for another device class.
+
+As an architectural test, a future SunSpec-aware adapter could map standardized
+DER measurements into the same semantic observation pipeline. A future
+non-Modbus adapter could do the same without pretending its operations are
+register blocks. Either would require explicit product support and appropriate
+firmware, but neither should require a new history store, query model, or cloud
+interface.
+
 ## Declarative collection profiles
 
 APEXpulse is authoritative for collection-profile definitions. A provisioned
 Bridge validates and persists the last successfully activated profile and can
 execute it offline without APEXpulse remaining connected.
 
-A profile may use only firmware-supported primitives. Initially this means
-read-only Modbus holding-register reads using FC03. A profile can describe:
+A profile may use only firmware-supported primitives. Separate conceptually:
+
+- transport/protocol binding and adapter schema version;
+- physical-identity recipe;
+- manufacturer/family/model/capability compatibility;
+- protocol-specific collection/read plan;
+- semantic sensor definitions and interpretation metadata;
+- cadence/freshness and deadband/change policy.
+
+Initially the only transport/protocol binding is Modbus TCP and the only
+collection primitive is read-only holding-register access using FC03. The
+initial profile can describe:
 
 - profile identifier, profile revision, and profile schema version;
 - manufacturer, family, model/generation, and capability constraints;
@@ -181,7 +232,23 @@ label the current app assigns to it.
 
 ## Unified observation pipeline
 
-Foreground proxy reads and background gap-filling reads feed one pipeline:
+A validated semantic observation contains enough information to interpret it
+without transport knowledge:
+
+- stable namespaced semantic sensor key;
+- raw value and type;
+- applicable schema/profile interpretation metadata;
+- monotonic timestamp, UTC mapping/time quality when available;
+- observation validity/quality and coverage meaning;
+- source/origin diagnostics where useful.
+
+Transport-specific request details may be retained for diagnostics and
+request/response validation, but neither a Modbus address nor an ADU defines the
+stored semantic identity. Persisted schema metadata must make every value
+interpretable without consulting whichever profile is currently installed.
+
+For the current Modbus TCP implementation, foreground proxy reads and background
+gap-filling reads feed one pipeline:
 
 ```text
 successful foreground FC03 response ----+
@@ -226,9 +293,10 @@ uncertain transactions produce no value observation.
 ### Background polling
 
 Background polling is freshness-driven gap filling, not a second fixed polling
-loop. For each profile block or explicitly defined freshness group, the
-scheduler tracks the latest valid covered observation. When foreground reads
-keep a group fresh, the corresponding internal read is skipped.
+loop. For each profile-defined collection unit or freshness group—the initial
+adapter uses Modbus read blocks—the scheduler tracks the latest valid covered
+observation. When foreground reads keep a group fresh, the corresponding
+internal operation is skipped.
 
 History completeness must not depend on clients: once a freshness deadline is
 due and arbitration permits, the collector performs the profile-defined read.
@@ -377,7 +445,8 @@ validated separately before creating a Bridge collection profile.
 ## Central battery transaction and observation boundary
 
 Future services must not depend directly on downstream proxy-session internals.
-One conceptual battery boundary owns:
+For the current Marstek/Modbus TCP product, one conceptual battery boundary
+owns:
 
 - the single persistent upstream socket;
 - complete-transaction serialization;
@@ -396,6 +465,14 @@ Consumers are:
 
 They must not create independent competing battery connections. No concrete C
 API is prescribed at this documentation stage.
+
+This transaction service may remain Modbus-TCP-specific internally, including
+its socket, ADU, and reconnect mechanics. Transport/protocol handling ends below
+the semantic observation boundary: history and cloud consume validated
+observations, not transactions or ADUs. A future explicitly supported protocol
+adapter may have different transport operations while publishing through the
+same observation boundary; it need not be forced through this Modbus transaction
+implementation.
 
 ### Foreground priority
 
@@ -441,6 +518,13 @@ records remain boot-relative where no trustworthy anchor exists.
 A history epoch represents continuity of one physical battery. Detailed binding
 and rediscovery policy is defined in
 [bridge-provisioning-and-discovery.md](bridge-provisioning-and-discovery.md).
+
+“Battery epoch” is correct current-product terminology. The durable history
+contract is continuity of one stable physical upstream identity plus its
+interpretable semantic schema. It does not encode an IPv4 address, TCP endpoint,
+Modbus unit/register address, or Marstek-specific MAC format. That distinction
+allows the same epoch/storage model to represent another supported energy-device
+class later without changing existing battery behavior.
 
 Start a new epoch or pause for reprovisioning only when stable physical identity
 changes. Do not start an epoch because of:
@@ -585,6 +669,10 @@ foreground observations + background gap filling
 
 Cloud requirements:
 
+- live and historical cloud data uses semantic keys/schema metadata, not
+  Modbus register addresses, ADUs, or Marstek-specific wire fields;
+- durable synchronization uses the logical history/query interface, not raw
+  flash records;
 - cloud demand does not cause duplicate battery polling when observations are
   already available;
 - cloud is never an independent battery poller;
@@ -702,6 +790,8 @@ counters are sufficient.
 - deterministic due-window/coalescing behavior;
 - foreground priority, background deferral/starvation, and no replay;
 - unified origin-independent ingestion;
+- transport-neutral semantic observations and history records using synthetic
+  adapter origins without requiring Modbus addresses or ADUs;
 - coverage runs and genuine gap reconstruction;
 - monotonic/UTC anchors and clock corrections;
 - epoch/schema/profile evolution;
