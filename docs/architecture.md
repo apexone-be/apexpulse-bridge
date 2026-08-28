@@ -177,47 +177,52 @@ RAM and reset at boot.
 
 **Status: decided subsystem boundary; not implemented.**
 
-History collection remains independent from the proxy. It will own its polling,
-register selection, sampling, filtering, aggregation, retention, and storage
-policy. The collector behaves as another client of the one local proxy:
+The accepted design is detailed in
+[history-architecture.md](history-architecture.md). A model-independent history
+engine will execute a constrained declarative collection profile provisioned by
+APEXpulse. A fresh Bridge has no profile and its collector is disabled; proxy
+and mDNS behavior remain fully available.
 
-```text
-History collector -> localhost:502 -> proxy arbitration -> battery
-```
-
-A literal loopback connection is currently preferred because it guarantees the
-same arbitration and connection-management path as APEXpulse, Home Assistant,
-and other clients. If an internal API is introduced for efficiency, it must
-preserve the same serialization semantics.
-
-A loopback collector would consume one of the downstream admission slots plus
-both a local client socket and its accepted proxy socket. Client limits and total
-socket budgeting must therefore be revisited before enabling the collector; the
-current six-socket proxy bound does not include future internal clients.
-
-Stopping or disabling the collector must not affect ordinary proxy operation.
+Successful external reads and low-priority background gap-filling reads feed
+one nonblocking validated observation pipeline. All battery work uses a central
+transaction boundary that owns the one persistent upstream connection,
+serialization, reconnect, timeout, and no-replay behavior. Foreground Modbus
+traffic has strict foreground admission priority; history may be incomplete or starved rather than
+increase client latency. The collector is not a loopback TCP client and does
+not consume a downstream admission slot or extra socket.
 
 ## Future history storage and timekeeping
 
-**Status: direction decided; format and retention undecided.**
+**Status: storage invariants decided; physical encoding and retention
+unvalidated.**
 
-The Bridge may act as an acquisition and history buffer, with high-resolution
-recent observations and progressively reduced older data. APEXpulse may later
-synchronize those observations into its own persistent database.
+History uses raw value-change events plus separate collection coverage, stored
+in a bounded append-only raw-flash ring with independently recoverable 4 KiB
+segments, CRC, and commit-last behavior. Exact encoding and retention remain
+provisional until portable codec tests and representative traces exist.
 
-Future history timestamps normally use UTC from NTP/SNTP. The monotonic ESP32
-clock remains appropriate for proxy wait, timeout, and response durations.
+Collection begins on boot-local monotonic time even without Internet. Append-only
+UTC/SNTP anchors later provide piecewise conversion without rewriting old
+timestamps. Detailed storage, time, battery-epoch, query, and OTA planning is in
+[history-architecture.md](history-architecture.md).
 
 ## Persistent configuration and provisioning
 
 **Status: future implementation.**
 
-Compile-time `main/config.h` is temporary. Persistent configuration will contain
-one battery address and upstream port, Wi-Fi settings, and settings for future
-Bridge services. It will not introduce multiple battery routing.
+Compile-time `main/config.h` is temporary. A future factory-fresh Bridge has no
+battery collection profile or battery binding. APEXpulse is the authoritative
+source of model-specific declarative collection profiles and normally performs
+battery identification, Bridge association, profile installation, and collector
+enablement. The installed last-valid profile operates offline.
 
-APEXpulse should eventually be the normal management UI. BLE provisioning is the
-preferred direction; a temporary Wi-Fi access point remains an alternative.
+Battery IP is cached routing state, not identity. A profile-driven stable
+physical identity binds configuration and history to one battery. A DHCP address
+change triggers controlled local rediscovery and exact identity matching; it
+does not create a new history epoch. Details, required logical management
+operations, and future APEXpulse changes are defined in
+[bridge-provisioning-and-discovery.md](bridge-provisioning-and-discovery.md).
+The concrete provisioning transport remains undecided.
 
 Generic Modbus TCP clients can use the stable
 `axpbridge-<bridge-id>.local` hostname. APEXpulse may discover Bridge instances
@@ -227,24 +232,36 @@ Future management services may add their own discovery metadata.
 
 ## Future management, OTA, and cloud services
 
-A local management API may expose Bridge identity, firmware version, uptime,
-reset reason, the configured battery, upstream state, proxy statistics, network
-state, and future collector/storage state. The existing serial-log diagnostics
-remain separate from that future API.
+A local management service may expose Bridge identity and status, profile
+validation/installation/activation, separate collector enablement, battery
+binding and rediscovery state, and future history queries. These are required
+logical operations; the concrete API and transport are a separate milestone.
+The existing serial-log diagnostics remain separate from that future service.
 
 OTA is required before appliance-style deployment. Update design must provide
 firmware authenticity and integrity.
 
-Cloud functionality is optional. Local clients, proxy operation, collection,
-and buffering must never depend on Internet availability. One future secure
-outbound Bridge connection may support history synchronization or remote access:
+Cloud functionality is optional. Local clients, rediscovery, installed profile
+execution, collection, and buffering must never depend on Internet availability.
+One future secure outbound Bridge connection may support history synchronization
+or separately approved remote operations:
 
 ```text
-APEXpulse -> cloud -> outbound Bridge connection -> local proxy -> battery
+local history -> outbound Bridge connection -> cloud
 ```
 
-Remote services behave as clients of the same one-battery proxy. The local
-Modbus service must not be exposed directly to the public Internet.
+Cloud does not become a second battery poller. It consumes the validated
+observation pipeline and durable history query/cursor boundary, with bounded
+backpressure and no ability to block local operation or ring rollover. Any
+future remote battery operation uses the central transaction boundary and needs
+explicit authentication, authorization, priority, and conflict rules. The local
+Modbus service is never exposed directly to the public Internet. Further cloud
+boundaries are recorded in both subsystem documents.
+
+Local history and optional cloud publication are independent consumers of
+validated battery observations. Failure or backpressure in either path must
+not disable or block the other, and neither may interfere with foreground
+Modbus proxy operation.
 
 ## Security
 
@@ -264,11 +281,17 @@ This sequence is guidance, not a version commitment:
 
 1. Continue sustained reliability and client-churn validation of the one-battery
    proxy.
-2. Replace compile-time settings with persistent one-battery configuration.
-3. Add discovery and user-friendly provisioning.
-4. Add a local management API.
-5. Add OTA firmware updates.
-6. Add the independent history collector and local buffering.
-7. Add history synchronization with APEXpulse.
-8. Add optional cloud history and secure remote access.
-9. Add alerts and additional optional services.
+2. Implement a generic semantic profile/schema model and strict validator.
+3. Extract successful foreground observations and prove freshness/gap filling
+   with a RAM-only history sink and explicit foreground/background arbitration.
+4. Add transactional profile management, APEXpulse provisioning, physical
+   battery binding, and controlled DHCP rediscovery.
+5. Add monotonic/UTC time anchors and a portable, fault-tested history codec.
+6. Introduce OTA-aware partitions, the raw-flash ring, recovery, queries, and
+   sustained hardware/power-loss validation.
+7. Add optional cloud history synchronization only after local history behavior
+   and its stable query/observation boundaries are proven.
+8. Treat remote cloud control, if approved, as a separate security milestone.
+
+The detailed staged plan is in
+[history-architecture.md](history-architecture.md#recommended-implementation-sequence).
